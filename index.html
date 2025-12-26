@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<title>高級圍棋對戰系統</title>
+<style>
+  body { font-family: "Microsoft JhengHei", sans-serif; background: #e0d0b0; text-align: center; margin: 0; padding: 20px; }
+  .container { display: flex; flex-direction: column; align-items: center; }
+  canvas { background: #deb887; box-shadow: 0 0 20px rgba(0,0,0,0.3); cursor: crosshair; border: 2px solid #5d4037; }
+  .controls { margin: 15px; display: flex; gap: 10px; }
+  button { padding: 8px 16px; cursor: pointer; border-radius: 4px; border: 1px solid #5d4037; background: #fff; transition: 0.3s; }
+  button:hover { background: #5d4037; color: #fff; }
+  .status-panel { background: rgba(255,255,255,0.7); padding: 10px 20px; border-radius: 20px; margin-bottom: 10px; font-weight: bold; }
+  #msg { color: #d32f2f; height: 24px; margin-top: 5px; }
+</style>
+</head>
+<body>
+
+<div class="container">
+  <h2>圍棋：人機對戰 (9x9)</h2>
+  <div class="status-panel">
+    <span id="turn-info">輪到：黑棋 (玩家)</span> | 
+    <span id="score-info">提子 - 黑: 0 / 白: 0</span>
+  </div>
+  
+  <canvas id="board" width="450" height="450"></canvas>
+  <div id="msg"></div>
+
+  <div class="controls">
+    <button onclick="passTurn()">虛手 (Pass)</button>
+    <button onclick="calculateResult()">申請結算</button>
+    <button onclick="resetGame()">重開局 (讓2子)</button>
+  </div>
+</div>
+
+<script>
+const SIZE = 9, GRID = 45, MARGIN = 45;
+const EMPTY = 0, BLACK = 1, WHITE = 2;
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+
+let board = Array.from({length: SIZE}, () => Array(SIZE).fill(EMPTY));
+let current = BLACK;
+let koPoint = null;
+let captives = { [BLACK]: 0, [WHITE]: 0 };
+let lastMove = null;
+let gameOver = false;
+
+// 初始化
+function init() {
+  drawBoard();
+}
+
+// --- 核心邏輯 ---
+
+function neighbors(x, y) {
+  return [[x-1,y],[x+1,y],[x,y-1],[x,y+1]].filter(([nx,ny])=>nx>=0&&ny>=0&&nx<SIZE&&ny<SIZE);
+}
+
+function getGroup(x, y, visited = new Set()) {
+  const color = board[y][x];
+  const key = `${x},${y}`;
+  if (visited.has(key)) return { stones: [], liberties: new Set() };
+  visited.add(key);
+
+  let stones = [[x, y]];
+  let liberties = new Set();
+
+  for (const [nx, ny] of neighbors(x, y)) {
+    if (board[ny][nx] === EMPTY) {
+      liberties.add(`${nx},${ny}`);
+    } else if (board[ny][nx] === color) {
+      const g = getGroup(nx, ny, visited);
+      g.stones.forEach(s => stones.push(s));
+      g.liberties.forEach(l => liberties.add(l));
+    }
+  }
+  return { stones, liberties };
+}
+
+function isForbidden(x, y, color) {
+  if (board[y][x] !== EMPTY) return true;
+  if (koPoint && koPoint.x === x && koPoint.y === y) return true;
+
+  // 模擬落子
+  board[y][x] = color;
+  let canCapture = false;
+  for (const [nx, ny] of neighbors(x, y)) {
+    if (board[ny][nx] !== EMPTY && board[ny][nx] !== color) {
+      if (getGroup(nx, ny).liberties.size === 0) canCapture = true;
+    }
+  }
+  
+  const selfLiberties = getGroup(x, y).liberties.size;
+  board[y][x] = EMPTY;
+
+  // 如果不能提對方子，且自己沒氣，就是禁著點（自殺）
+  return !canCapture && selfLiberties === 0;
+}
+
+// --- 繪圖功能 ---
+
+function drawBoard() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  
+  // 畫線
+  ctx.strokeStyle = "#333";
+  ctx.lineWidth = 1;
+  for (let i = 0; i < SIZE; i++) {
+    // 橫線
+    ctx.beginPath();
+    ctx.moveTo(MARGIN, MARGIN + i * GRID);
+    ctx.lineTo(MARGIN + (SIZE - 1) * GRID, MARGIN + i * GRID);
+    ctx.stroke();
+    // 直線
+    ctx.beginPath();
+    ctx.moveTo(MARGIN + i * GRID, MARGIN);
+    ctx.lineTo(MARGIN + i * GRID, MARGIN + (SIZE - 1) * GRID);
+    ctx.stroke();
+  }
+
+  // 星點 (9x9 只有中心)
+  ctx.fillStyle = "#333";
+  ctx.beginPath();
+  ctx.arc(MARGIN + 4 * GRID, MARGIN + 4 * GRID, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 畫棋子與提示
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      if (board[y][x] !== EMPTY) {
+        drawStone(x, y, board[y][x]);
+        checkAtari(x, y); // 叫吃警告
+      } else if (isForbidden(x, y, current)) {
+        drawForbidden(x, y);
+      }
+    }
+  }
+  
+  if (lastMove) {
+    ctx.strokeStyle = "red";
+    ctx.strokeRect(MARGIN + lastMove.x * GRID - 5, MARGIN + lastMove.y * GRID - 5, 10, 10);
+  }
+}
+
+function drawStone(x, y, color) {
+  const cx = MARGIN + x * GRID;
+  const cy = MARGIN + y * GRID;
+  
+  ctx.beginPath();
+  ctx.arc(cx, cy, 18, 0, Math.PI * 2);
+  const grad = ctx.createRadialGradient(cx-5, cy-5, 2, cx, cy, 18);
+  if (color === BLACK) {
+    grad.addColorStop(0, "#666");
+    grad.addColorStop(1, "#000");
+  } else {
+    grad.addColorStop(0, "#fff");
+    grad.addColorStop(1, "#ccc");
+  }
+  ctx.fillStyle = grad;
+  ctx.shadowBlur = 4;
+  ctx.shadowColor = "rgba(0,0,0,0.4)";
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = "#333";
+  ctx.stroke();
+}
+
+function checkAtari(x, y) {
+  const g = getGroup(x, y);
+  if (g.liberties.size === 1) {
+    const [lx, ly] = Array.from(g.liberties)[0].split(',').map(Number);
+    ctx.fillStyle = "rgba(255, 0, 0, 0.4)";
+    ctx.beginPath();
+    ctx.arc(MARGIN + lx * GRID, MARGIN + ly * GRID, 8, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+function drawForbidden(x, y) {
+  ctx.fillStyle = "rgba(0,0,0,0.1)";
+  ctx.fillText("×", MARGIN + x * GRID - 4, MARGIN + y * GRID + 5);
+}
+
+// --- 遊戲動作 ---
+
+canvas.onclick = e => {
+  if (gameOver || current === WHITE) return;
+  const x = Math.round((e.offsetX - MARGIN) / GRID);
+  const y = Math.round((e.offsetY - MARGIN) / GRID);
+  
+  if (x >= 0 && x < SIZE && y >= 0 && y < SIZE) {
+    if (makeMove(x, y, BLACK)) {
+      document.getElementById("msg").innerText = "電腦思考中...";
+      setTimeout(computerMove, 600);
+    }
+  }
+};
+
+function makeMove(x, y, color) {
+  if (isForbidden(x, y, color)) {
+    document.getElementById("msg").innerText = "此處為禁著點或劫位！";
+    return false;
+  }
+
+  board[y][x] = color;
+  let capturedCount = 0;
+  let tempKo = null;
+
+  neighbors(x, y).forEach(([nx, ny]) => {
+    if (board[ny][nx] !== EMPTY && board[ny][nx] !== color) {
+      const g = getGroup(nx, ny);
+      if (g.liberties.size === 0) {
+        capturedCount += g.stones.length;
+        if (g.stones.length === 1) tempKo = { x: nx, y: ny };
+        g.stones.forEach(([sx, sy]) => board[sy][sx] = EMPTY);
+      }
+    }
+  });
+
+  captives[color] += capturedCount;
+  koPoint = (capturedCount === 1 && getGroup(x, y).liberties.size === 1) ? tempKo : null;
+  lastMove = { x, y };
+  current = (color === BLACK) ? WHITE : BLACK;
+  
+  updateUI();
+  drawBoard();
+  document.getElementById("msg").innerText = "";
+  return true;
+}
+
+function computerMove() {
+  if (gameOver) return;
+  
+  // 簡單 AI 邏輯
+  let moves = [];
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      if (!isForbidden(x, y, WHITE)) {
+        // 評分：提子優先 > 逃跑 > 隨機
+        let score = 0;
+        board[y][x] = WHITE;
+        neighbors(x,y).forEach(([nx,ny]) => {
+          if(board[ny][nx] === BLACK && getGroup(nx,ny).liberties.size === 0) score += 10;
+        });
+        if(getGroup(x,y).liberties.size === 1) score -= 5;
+        board[y][x] = EMPTY;
+        moves.push({x, y, score: score + Math.random()});
+      }
+    }
+  }
+
+  if (moves.length > 0) {
+    moves.sort((a, b) => b.score - a.score);
+    makeMove(moves[0].x, moves[0].y, WHITE);
+  } else {
+    passTurn();
+  }
+}
+
+function passTurn() {
+  current = (current === BLACK) ? WHITE : BLACK;
+  updateUI();
+  if (current === WHITE) setTimeout(computerMove, 500);
+}
+
+function updateUI() {
+  document.getElementById("turn-info").innerText = `輪到：${current === BLACK ? "黑棋 (玩家)" : "白棋 (電腦)"}`;
+  document.getElementById("score-info").innerText = `提子 - 黑: ${captives[BLACK]} / 白: ${captives[WHITE]}`;
+}
+
+// --- 終局計算 ---
+
+function calculateResult() {
+  gameOver = true;
+  let blackTerritory = 0;
+  let whiteTerritory = 0;
+  let visited = new Set();
+
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      if (board[y][x] === EMPTY && !visited.has(`${x},${y}`)) {
+        const area = getArea(x, y, visited);
+        if (area.owner === BLACK) blackTerritory += area.size;
+        if (area.owner === WHITE) whiteTerritory += area.size;
+      }
+    }
+  }
+
+  // 圍棋規則：黑棋貼目 (9x9 通常貼 7 目)
+  const finalBlack = blackTerritory + captives[BLACK];
+  const finalWhite = whiteTerritory + captives[WHITE] + 7;
+
+  alert(`結算結果：\n黑棋 (地+提子): ${finalBlack}\n白棋 (地+提子+貼目7): ${finalWhite}\n\n${finalBlack > finalWhite ? "黑棋勝！" : "白棋勝！"}`);
+}
+
+function getArea(x, y, globalVisited) {
+  let q = [[x, y]];
+  let areaStones = [];
+  let visited = new Set();
+  let owners = new Set();
+  
+  visited.add(`${x},${y}`);
+  globalVisited.add(`${x},${y}`);
+
+  while(q.length > 0) {
+    let [cx, cy] = q.shift();
+    areaStones.push([cx, cy]);
+    
+    for (const [nx, ny] of neighbors(cx, cy)) {
+      if (board[ny][nx] === EMPTY) {
+        if (!visited.has(`${nx},${ny}`)) {
+          visited.add(`${nx},${ny}`);
+          globalVisited.add(`${nx},${ny}`);
+          q.push([nx, ny]);
+        }
+      } else {
+        owners.add(board[ny][nx]);
+      }
+    }
+  }
+
+  let owner = null;
+  if (owners.size === 1) owner = owners.values().next().value;
+  return { size: areaStones.length, owner };
+}
+
+function resetGame() {
+  board = Array.from({length: SIZE}, () => Array(SIZE).fill(EMPTY));
+  // 讓子規則 (2子範例)
+  board[2][6] = BLACK;
+  board[6][2] = BLACK;
+  current = WHITE; // 讓子後白棋先走
+  gameOver = false;
+  captives = { [BLACK]: 0, [WHITE]: 0 };
+  lastMove = null;
+  drawBoard();
+  updateUI();
+  setTimeout(computerMove, 500);
+}
+
+init();
+</script>
+
+</body>
+</html>
